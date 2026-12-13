@@ -106,25 +106,22 @@ final class MediaLibraryService
             'uploader' => $includeUploader ? $this->uploader($item->admin_id) : null,
             'owner_id' => $entry->getOwnerId(), 'owner_type' => $entry->getOwnerType()?->value,
             'kind' => $kind, 'extension' => $ext, 'source' => $item->url,
-            'albums' => array_values(array_map(fn($link) => $link->album_id, (new AlbumItem(null, false))->useConnectionFrom($item)->newQuery()->where(['item_id' => $item->id])->getModels())),
+            'albums' => array_values(array_map(fn($link) => $link->album_id, (new AlbumItem(null, false))->useConnectionFrom($item)->findBy(['item_id' => $item->id]))),
         ];
     }
 
     private function uploader(?int $id): ?array
     {
         if ($id === null) return null;
-        // Manual construction avoids resolving the administrator from the current session.
-        $admin = new \admin\model\AdminModel(null, true);
-        $models = $admin->table('awt_admin')
+        $uploader = (new \dbms\facade\DataBase())->source('awt_admin')
             ->select(['id', 'firstname', 'lastname', 'username', 'profile_picture'])
-            ->where(['id' => $id])->getModels(1);
-        if (!$models) return null;
-        $uploader = $models[0];
+            ->whereEquals('id', $id)->first();
+        if ($uploader === null) return null;
         return [
-            'id' => $uploader->id,
-            'name' => trim(($uploader->firstname ?? '') . ' ' . ($uploader->lastname ?? '')),
-            'username' => $uploader->username ?? '',
-            'profile_picture' => $uploader->profile_picture ?? null,
+            'id' => $uploader['id'],
+            'name' => trim(($uploader['firstname'] ?? '') . ' ' . ($uploader['lastname'] ?? '')),
+            'username' => $uploader['username'] ?? '',
+            'profile_picture' => $uploader['profile_picture'] ?? null,
         ];
     }
 
@@ -152,7 +149,7 @@ final class MediaLibraryService
                     $item->admin_id = $adminId;
                     // Storage IDs remain stable when a file is renamed.
                     $item->url = '/media/' . $entry->getId() . '-' . rawurlencode($entry->getName());
-                    if (!$item->saveModel()) throw new \RuntimeException('Could not save media item.');
+                    if (!$item->save()) throw new \RuntimeException('Could not save media item.');
                     if ($album) $this->attach($album, $item, $adminId);
                 });
                 $result['items'][] = $item->id;
@@ -178,7 +175,7 @@ final class MediaLibraryService
         }
         if (!self::manager()->rename($item->storage_id, $name)) throw new \RuntimeException('Could not rename file.');
         // Keep the public URL stable; it is a database lookup, not a filesystem path.
-        foreach ($item->memberships() as $link) if ($link->album && !$link->album->save()) throw new \RuntimeException('Could not update album.');
+        foreach ($item->memberships() as $link) $link->album?->touch();
     }
 
     public function delete(int $id): void
@@ -186,16 +183,16 @@ final class MediaLibraryService
         $item = $this->item($id);
         $item->transaction(function () use ($item): void {
             // Clear through models as well as the FK, so cached album reads are invalidated.
-            $covers = (new Album())->useConnectionFrom($item)->newQuery()->where(['cover_image_id' => $item->id])->getModels();
+            $covers = (new Album())->useConnectionFrom($item)->findBy(['cover_image_id' => $item->id]);
             foreach ($covers as $album) {
                 $album->cover_image_id = null;
-                if (!$album->save()) throw new \RuntimeException('Could not clear album cover.');
+                $album->touch();
             }
             foreach ($item->memberships() as $link) {
-                if ($link->album && !$link->album->save()) throw new \RuntimeException('Could not update album.');
-                if (!$link->deleteModel()) throw new \RuntimeException('Could not remove membership.');
+                $link->album?->touch();
+                $link->delete();
             }
-            if (!$item->deleteModel()) throw new \RuntimeException('Could not remove media item.');
+            $item->delete();
             if (!self::manager()->delete($item->storage_id)) throw new \RuntimeException('Could not delete file.');
         });
     }
@@ -205,9 +202,9 @@ final class MediaLibraryService
         $album = $this->album($id);
         $album->transaction(function () use ($album): void {
             foreach ($album->memberships as $link) {
-                if (!$link->deleteModel()) throw new \RuntimeException('Could not remove membership.');
+                $link->delete();
             }
-            if (!$album->deleteModel()) throw new \RuntimeException('Could not delete album.');
+            $album->delete();
         });
     }
 
@@ -231,7 +228,7 @@ final class MediaLibraryService
         $album->name = self::albumName($name);
         $album->admin_id = $adminId;
         $album->creation_date = $album->update_date = date('Y-m-d H:i:s');
-        if (!$album->saveModel()) throw new \RuntimeException('Could not create album.');
+        if (!$album->save()) throw new \RuntimeException("Could not create album.");
         return $album;
     }
 
@@ -286,7 +283,7 @@ final class MediaLibraryService
         }
         $album->name = $name;
         $album->cover_image_id = $coverImageId;
-        if (!$album->save()) throw new \RuntimeException('Could not update album.');
+        $album->touch();
     }
 
     public function addItems(int $albumId, array $ids, int $adminId): void
@@ -304,12 +301,13 @@ final class MediaLibraryService
     private function attach(Album $album, MediaItem $item, int $adminId): void
     {
         $link = (new AlbumItem())->useConnectionFrom($album);
-        if ($link->table('media_library_album_item')->select(['id'])->where(['album_id' => $album->id, 'item_id' => $item->id])->get(1)) return;
+        if ($link->findBy(['album_id' => $album->id, 'item_id' => $item->id]) !== []) return;
         $link->item_id = $item->id;
         $link->album_id = $album->id;
         $link->admin_id = $adminId;
         $link->creation_date = date('Y-m-d H:i:s');
-        if (!$link->saveModel() || !$album->save()) throw new \RuntimeException('Could not add file to album.');
+        if (!$link->save()) throw new \RuntimeException('Could not add file to album.');
+        $album->touch();
     }
 
     public function moveItems(int $sourceId, int $destinationId, array $ids, int $adminId): void
@@ -334,9 +332,9 @@ final class MediaLibraryService
             if (array_diff($ids, $members)) throw new \InvalidArgumentException('Some selected files are no longer in this album. Refresh and try again.');
             if (in_array($album->cover_image_id, $ids, true)) $album->cover_image_id = null;
             foreach ($links as $link) {
-                if (!$link->deleteModel()) throw new \RuntimeException('Could not remove album item.');
+                $link->delete();
             }
-            if (!$album->save()) throw new \RuntimeException('Could not update album.');
+            $album->touch();
         });
     }
 

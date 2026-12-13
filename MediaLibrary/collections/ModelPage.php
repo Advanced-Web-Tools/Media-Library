@@ -1,17 +1,23 @@
 <?php
+
 namespace MediaLibrary\collections;
+
+use dbms\facade\DataBase;
 use model\{Model, ModelCollection};
 use object\ObjectCollection;
 
-/** A bounded collection: the base framework constructor otherwise selects the whole table. */
 final class ModelPage extends ModelCollection
 {
-    public function __construct(private Model $prototype, int $limit, int $offset)
+    public function __construct(private Model $prototype, int $limit, int $offset, DataBase $database = new DataBase())
     {
-        \database\DatabaseManager::__construct();
-        $this->useConnectionFrom($prototype);
         $this->obCollection = (new ObjectCollection())->setKey('id')->setStrictType(Model::class);
-        foreach ($prototype->getModels($limit, $offset) as $model) $this->obCollection->add($model);
+        foreach ($database->source($prototype->source)->limit($limit, $offset)->get() as $row) {
+            $model = clone $prototype;
+            $model->useDatabase($database)->fromArray($row);
+            $model->setSelectorValue($row[$model->selectorField] ?? null);
+            $this->obCollection->add($model);
+        }
     }
+
     public function getModel(): string { return $this->prototype::class; }
 }

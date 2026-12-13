@@ -1,7 +1,8 @@
 <?php
 namespace MediaLibrary\services;
-use MediaLibrary\collections\ModelPage;
-use MediaLibrary\models\{MediaItem, AlbumFeed};
+use dbms\facade\DataBase;
+use dbms\provider\sql\IPdoConnection;
+use PDO;
 use vfs\storage\{StorageEntry, StorageAccess};
 
 final class MediaFeed
@@ -16,25 +17,30 @@ final class MediaFeed
     {
         $this->validate($offset, $search, $limit);
         if (!in_array($kind, ['', 'image', 'video', 'audio', 'document'], true)) throw new \InvalidArgumentException('Invalid media type.');
-        $query = (new MediaItem(null, false))->newQuery()->select([
-            'media_library_item.*', 'awt_storage.name AS storage_name', 'awt_storage.path AS storage_path',
-            'awt_storage.size AS storage_size', 'awt_storage.middleware AS storage_middleware',
-            $coverId === null ? '0 AS cover_priority' : '(media_library_item.id = ' . (int) $coverId . ') AS cover_priority',
-        ]);
-        $condition = 'awt_storage.id = media_library_item.storage_id';
-        if ($kind !== '') $condition .= ' AND (' . $this->typeCondition('awt_storage.name', $kind) . ')';
-        if ($excludeAlbumId !== null) $condition .= ' AND NOT EXISTS (SELECT 1 FROM media_library_album_item WHERE media_library_album_item.item_id = media_library_item.id AND media_library_album_item.album_id = ' . (int) $excludeAlbumId . ')';
-        $query->join('awt_storage', $condition)->like(['awt_storage.name' => '%' . $search . '%']);
-        if ($albumId !== null) {
-            $query->join('media_library_album_item', 'media_library_album_item.item_id = media_library_item.id')
-                ->andWhere(['media_library_album_item.album_id' => $albumId]);
+        $cover = $coverId === null ? '0' : 'CASE WHEN i.id = ' . $coverId . ' THEN 1 ELSE 0 END';
+        $sql = "SELECT i.*, s.name AS storage_name, s.path AS storage_path, s.size AS storage_size,
+                s.middleware AS storage_middleware, $cover AS cover_priority
+                FROM media_library_item i JOIN awt_storage s ON s.id = i.storage_id";
+        $bindings = [':search' => '%' . $search . '%'];
+        $conditions = ['s.name LIKE :search'];
+        if ($kind !== '') $conditions[] = '(' . $this->typeCondition('s.name', $kind) . ')';
+        if ($excludeAlbumId !== null) {
+            $conditions[] = 'NOT EXISTS (SELECT 1 FROM media_library_album_item excluded WHERE excluded.item_id = i.id AND excluded.album_id = :excluded)';
+            $bindings[':excluded'] = $excludeAlbumId;
         }
-        $query->orderBy('cover_priority', 'DESC')->orderBy($albumId === null ? 'media_library_item.id' : 'media_library_album_item.id', 'DESC');
-        $models = iterator_to_array(new ModelPage($query, $limit + 1, $offset));
+        if ($albumId !== null) {
+            $sql .= ' JOIN media_library_album_item link ON link.item_id = i.id';
+            $conditions[] = 'link.album_id = :album';
+            $bindings[':album'] = $albumId;
+        }
+        $order = $albumId === null ? 'i.id' : 'link.id';
+        $sql .= ' WHERE ' . implode(' AND ', $conditions) . " ORDER BY cover_priority DESC, $order DESC";
+        $models = $this->rows($sql, $bindings, $limit + 1, $offset);
         $hasMore = count($models) > $limit;
         $items = [];
         foreach (array_slice($models, 0, $limit) as $model) {
-            $entry = (new StorageEntry())->hydrateRow(['id' => $model->storage_id, 'name' => $model->storage_name, 'path' => $model->storage_path, 'middleware' => $model->storage_middleware]);
+            $entry = new StorageEntry();
+            $entry->fromArray(['id' => $model->storage_id, 'name' => $model->storage_name, 'path' => $model->storage_path, 'middleware' => $model->storage_middleware]);
             try { StorageAccess::authorize($entry); }
             catch (\vfs\storage\StorageAccessDenied) { continue; }
             $extension = strtolower(pathinfo($model->storage_name, PATHINFO_EXTENSION));
@@ -48,13 +54,15 @@ final class MediaFeed
     public function albums(int $offset = 0, string $search = '', bool $includeEmpty = false, int $limit = self::PAGE_SIZE): array
     {
         $this->validate($offset, $search, $limit);
-        $query = (new AlbumFeed(null, false))->newQuery()->select([
-            'DISTINCT media_library_album.*',
-            '(SELECT COUNT(*) FROM media_library_album_item WHERE media_library_album_item.album_id = media_library_album.id) AS item_count',
-            '(SELECT COUNT(*) FROM media_library_album_item JOIN media_library_item ON media_library_item.id = media_library_album_item.item_id JOIN awt_storage ON awt_storage.id = media_library_item.storage_id WHERE media_library_album_item.album_id = media_library_album.id AND (' . $this->typeCondition('awt_storage.name', 'image') . ')) AS image_count',
-        ])->like(['media_library_album.name' => '%' . $search . '%']);
-        if (!$includeEmpty) $query->join('media_library_album_item', 'media_library_album_item.album_id = media_library_album.id');
-        $models = iterator_to_array(new ModelPage($query->orderBy('media_library_album.id', 'DESC'), $limit + 1, $offset));
+        $imageCondition = $this->typeCondition('s.name', 'image');
+        $sql = "SELECT a.*, (SELECT COUNT(*) FROM media_library_album_item link WHERE link.album_id = a.id) AS item_count,
+            (SELECT COUNT(*) FROM media_library_album_item link JOIN media_library_item i ON i.id = link.item_id
+             JOIN awt_storage s ON s.id = i.storage_id WHERE link.album_id = a.id AND ($imageCondition)) AS image_count
+            FROM media_library_album a WHERE a.name LIKE :search";
+        if (!$includeEmpty) {
+            $sql .= ' AND EXISTS (SELECT 1 FROM media_library_album_item link WHERE link.album_id = a.id)';
+        }
+        $models = $this->rows($sql . ' ORDER BY a.id DESC', [':search' => '%' . $search . '%'], $limit + 1, $offset);
         $hasMore = count($models) > $limit;
         $items = [];
         foreach (array_slice($models, 0, $limit) as $album) {
@@ -63,6 +71,20 @@ final class MediaFeed
                 'previews' => $this->items(0, $album->id, limit: 3, coverId: $album->cover_image_id)['items']];
         }
         return ['items' => $items, 'has_more' => $hasMore, 'next_offset' => $hasMore ? $offset + $limit : null];
+    }
+
+    private function rows(string $sql, array $bindings, int $count, int $offset): array
+    {
+        $connection = (new DataBase())->connection();
+        if (!$connection instanceof IPdoConnection || ($pdo = $connection->pdo()) === null) {
+            throw new \LogicException('The media feed requires a SQL provider.');
+        }
+        $statement = $pdo->prepare($sql . ' LIMIT :count OFFSET :offset');
+        foreach ($bindings + [':count' => $count, ':offset' => $offset] as $key => $value) {
+            $statement->bindValue($key, $value, is_int($value) ? PDO::PARAM_INT : PDO::PARAM_STR);
+        }
+        $statement->execute();
+        return $statement->fetchAll(PDO::FETCH_OBJ);
     }
 
     private function typeCondition(string $column, string $kind): string

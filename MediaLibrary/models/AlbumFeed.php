@@ -1,8 +1,10 @@
 <?php
+
 namespace MediaLibrary\models;
-use database\trait\DoNotCache;
-final class AlbumFeed extends MediaModel
+
+use model\Model;
+
+final class AlbumFeed extends Model
 {
-    use DoNotCache;
-    protected function tableName(): string { return 'media_library_album'; }
+    public function inferSourceName(): string { return 'media_library_album'; }
 }

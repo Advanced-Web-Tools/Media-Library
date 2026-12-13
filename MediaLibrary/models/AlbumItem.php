@@ -7,8 +7,8 @@ final class AlbumItem extends MediaModel implements IRelationBelongs, IRelationW
     public ?int $item_id = null;
     public ?int $album_id = null;
     public ?string $creation_date = null;
-    public ?MediaItem $item = null;
-    public ?Album $album = null;
+    public ?MediaItem $item { get => $this->relation(MediaItem::class, $this->item_id); }
+    public ?Album $album { get => $this->relation(Album::class, $this->album_id); }
     protected function writableAttributes(): ?array { return ['id', 'admin_id', 'item_id', 'album_id', 'creation_date']; }
     protected function tableName(): string { return 'media_library_album_item'; }
     public function belongsTo(): array { return ['model' => Album::class, 'column' => 'album_id', 'as' => 'album']; }

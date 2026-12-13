@@ -15,11 +15,12 @@ register_shutdown_function(static function () use ($temporary): void {
     foreach ($files as $file) ($file->isDir() && !$file->isLink()) ? rmdir($file->getPathname()) : unlink($file->getPathname());
     rmdir($temporary);
 });
-define('CONFIG', $temporary);
+define('CONFIG', $temporary . '/');
 define('DATA', $temporary . '/');
 define('DB_TYPE', 'sqlite');
 define('DEBUG', false);
 file_put_contents(CONFIG . '/awt_db.php', '<?php');
+file_put_contents(CONFIG . 'services', serialize([]));
 spl_autoload_register(static function (string $class) use ($framework): void {
     $path = str_replace('\\', '/', $class) . '.php';
     $file = str_starts_with($class, 'MediaLibrary\\')
@@ -61,19 +62,19 @@ use vfs\storage\{StorageEntry, StorageRepository};
 use vfs\storage\enums\EOwnerType;
 
 // Simulate upgrading an installation created before album covers existed.
-$wizard = database\creator\TableWizard::create(7);
-foreach ([
-    database\creator\ColumnCreator::INT('id')->primary()->autoIncrement(),
-    database\creator\ColumnCreator::INT('admin_id')->nullable()->foreignKey('awt_admin', 'id', 'SET NULL', 'CASCADE'),
-    database\creator\ColumnCreator::VARCHAR('name', '255'),
-    database\creator\ColumnCreator::DATETIME('creation_date'),
-    database\creator\ColumnCreator::DATETIME('update_date'),
-] as $column) $wizard->addColumn($column);
-$wizard->createTable('media_library_album');
+$database = new dbms\facade\DataBase();
+$schema = $database->schema();
+$pdo->exec('CREATE TABLE media_library_album (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, admin_id INTEGER REFERENCES awt_admin(id) ON DELETE SET NULL ON UPDATE CASCADE,
+    name TEXT NOT NULL, creation_date TEXT NOT NULL, update_date TEXT NOT NULL
+)');
+(new dbms\source\SourceRegistry($database))->registerSource('media_library_album', 7, [
+    'id' => 'int', 'admin_id' => 'int', 'name' => 'varchar', 'creation_date' => 'datetime', 'update_date' => 'datetime',
+]);
 MediaLibrarySchema::install(7);
-check($wizard->columnExists('media_library_album', 'cover_image_id'), 'Upgrade migration must add cover_image_id.');
+check($schema->fieldExists('media_library_album', 'cover_image_id'), 'Upgrade migration must add cover_image_id.');
 // Also exercise a fresh installation and repeatability.
-foreach (['media_library_album_item', 'media_library_album', 'media_library_item'] as $table) $wizard->dropTable($table);
+foreach (['media_library_album_item', 'media_library_album', 'media_library_item'] as $table) $schema->drop($table);
 MediaLibrarySchema::install(7);
 MediaLibrarySchema::install(7);
 check((int) $pdo->query('SELECT COUNT(*) FROM awt_table')->fetchColumn() === 3, 'Migration must be repeatable.');
@@ -86,7 +87,7 @@ $entry = (new StorageEntry())->setName('photo.png')->setPath($path)->setSize(fil
 $entry = (new StorageRepository())->create($entry);
 $item = new MediaItem();
 $item->storage_id = $entry->id; $item->admin_id = 1; $item->url = '/media/' . $entry->id . '-photo.png';
-check($item->saveModel() !== null, 'Media model insert failed.');
+check($item->save() !== null, 'Media model insert failed.');
 $service->addItems($album->id, [$item->id, $item->id], 1);
 $service->addItems($album->id, [$item->id], 1);
 check(count(new AlbumItems()) === 1, 'Repeated add must not duplicate membership.');
@@ -177,7 +178,7 @@ $previewItem = new MediaItem();
 $previewItem->storage_id = $previewEntry->id;
 $previewItem->admin_id = 3;
 $previewItem->url = '/media/' . $previewEntry->id . '-preview.png';
-$previewItem->saveModel();
+$previewItem->save();
 $service->addItems($pageAlbum->id, [$previewItem->id], 3);
 $documentPath = DATA . 'document.txt';
 file_put_contents($documentPath, 'Cover selection test document.');
@@ -186,7 +187,7 @@ $documentItem = new MediaItem();
 $documentItem->storage_id = $documentEntry->id;
 $documentItem->admin_id = 3;
 $documentItem->url = '/media/' . $documentEntry->id . '-document.txt';
-$documentItem->saveModel();
+$documentItem->save();
 $service->addItems($pageAlbum->id, [$documentItem->id], 3);
 $service->updateAlbum($service->album($pageAlbum->id), 'Render test', $previewItem->id);
 check($service->albums()[0]['previews'][0]['id'] === $previewItem->id, 'Chosen cover must take priority over the newest album item.');
@@ -272,11 +273,11 @@ for ($index = 0; $index < 53; $index++) {
     $storage = (new StorageRepository())->create((new StorageEntry())->setName(sprintf('Paged image %02d.png', $index))->setPath($filePath)->setSize(filesize($filePath))->setLastModified(time())->setOwnerType(EOwnerType::PACKAGE)->setOwnerId(7));
     $seed = new MediaItem();
     $seed->storage_id = $storage->id; $seed->admin_id = 3; $seed->url = '/media/' . $storage->id . '-image.png';
-    $seedIds[] = $seed->saveModel();
+    $seedIds[] = $seed->save();
     if ($index < 27) {
         $link = new AlbumItem();
         $link->item_id = $seed->id; $link->album_id = $pageAlbum->id; $link->admin_id = 3; $link->creation_date = date('Y-m-d H:i:s');
-        $link->saveModel();
+        $link->save();
     }
 }
 $found = []; $offset = 0; $pages = 0;
@@ -302,7 +303,7 @@ for ($index = 0; $index < 2; $index++) {
     $filePath = DATA . 'bulk-' . $index . '.txt'; file_put_contents($filePath, 'Bulk operation fixture');
     $storage = (new StorageRepository())->create((new StorageEntry())->setName('bulk-' . $index . '.txt')->setPath($filePath)->setSize(filesize($filePath))->setLastModified(time())->setOwnerType(EOwnerType::PACKAGE)->setOwnerId(7));
     $model = new MediaItem(); $model->storage_id = $storage->id; $model->admin_id = 3; $model->url = '/media/' . $storage->id . '-bulk.txt';
-    $bulkIds[] = $model->saveModel();
+    $bulkIds[] = $model->save();
 }
 $countBefore = count(new Albums());
 try { $service->createAlbumWithItems('Must roll back', [$bulkIds[0], 999999], 3); throw new RuntimeException('Invalid bulk create should fail.'); }

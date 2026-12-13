@@ -27,7 +27,7 @@ final class MediaLibraryController extends DashboardControllerBase
         $admin = new Admin();
         // Dashboard's permission helper sends a response but does not terminate execution.
         if (!$admin->checkPermission(2)) exit;
-        $this->adminId = $admin->getKey();
+        $this->adminId = $admin->id;
         $this->media = new MediaLibraryService();
     }
 

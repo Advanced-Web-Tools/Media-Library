@@ -12,9 +12,9 @@ final class MediaFileController extends Controller
         $file = is_array($params) ? ($params['file'] ?? '') : '';
         if (!preg_match('/^([1-9][0-9]*)-(.+)$/D', $file, $match)) return Response::make(404, 'File not found.')->data([])->asJson();
         $prototype = new MediaItem();
-        $rows = $prototype->find('storage_id', (int) $match[1]);
+        $rows = $prototype->findBy(['storage_id' => (int) $match[1]]);
         if (!$rows) return Response::make(404, 'File not found.')->data([])->asJson();
-        $item = $prototype->hydrateRow($rows[0]);
+        $item = $rows[0];
         if (!$item->storage || rawurldecode(basename($item->url)) !== rawurldecode($file)) return Response::make(404, 'File not found.')->data([])->asJson();
         try { StorageAccess::authorize($item->storage); }
         catch (\vfs\storage\StorageAccessDenied) { return Response::make(403, 'Access denied.')->data([])->asJson(); }
